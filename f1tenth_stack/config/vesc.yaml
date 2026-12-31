@@ -54,4 +54,8 @@ throttle_interpolator:
     tachometer_ticks_to_meters_gain: 0.00225
     # servo smoother - limits rotation speed and smooths anything above limit
     max_servo_speed: 3.2 # radians/second
+<<<<<<< HEAD
     servo_smoother_rate: 75.0 # messages/sec
+=======
+    servo_smoother_rate: 1000.0 # messages/sec; actual timing depends on executor/transport
+>>>>>>> eb7117f0eb6e8484a46d6ec126f427c814a59c38

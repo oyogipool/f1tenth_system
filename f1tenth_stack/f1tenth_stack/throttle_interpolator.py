@@ -79,7 +79,7 @@ class ThrottleInterpolator(Node):
             self._process_servo_command,
             1)
 
-        self.max_delta_servo = abs(self.steering_angle_to_servo_gain * self.max_servo_speed / self.servo_smoother_rate)
+        self.last_servo_publish_ns = self.get_clock().now().nanoseconds
         self.servo_timer = self.create_timer(1.0/self.servo_smoother_rate, self._publish_servo_command)
 
         self.max_delta_rpm = abs(self.speed_to_erpm_gain * self.max_acceleration / self.throttle_smoother_rate)
@@ -101,8 +101,14 @@ class ThrottleInterpolator(Node):
         self.desired_rpm = input_rpm
 
     def _publish_servo_command(self):
+        now_ns = self.get_clock().now().nanoseconds
+        # Executor jitter must not reduce the configured radians/second slew.
+        # Use the timer's ROS clock; rebase without movement after a clock reset.
+        elapsed = max(0, now_ns - self.last_servo_publish_ns) * 1e-9
+        self.last_servo_publish_ns = now_ns
+        max_delta_servo = abs(self.steering_angle_to_servo_gain * self.max_servo_speed) * elapsed
         desired_delta = self.desired_servo_position-self.last_servo
-        clipped_delta = max(min(desired_delta, self.max_delta_servo), -self.max_delta_servo)
+        clipped_delta = max(min(desired_delta, max_delta_servo), -max_delta_servo)
         smoothed_servo = self.last_servo + clipped_delta
         self.last_servo = smoothed_servo
         servo_msg = Float64()
