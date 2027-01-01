@@ -21,9 +21,58 @@
 # SOFTWARE.
 
 import rclpy
+from time import monotonic_ns
 from rclpy.node import Node
 
 from std_msgs.msg import Float64
+
+class ServoTimingStats:
+    """Constant-space wall-time diagnostics; all durations are nanoseconds.
+
+    Called by the single-threaded executor. Logging/aggregation are excluded
+    from callback duration, but their delays appear in the next start interval.
+    Threshold counts overlap: a 25 ms gap increments all three counters.
+    """
+    def __init__(self, now_ns, period_ns=5_000_000_000):
+        self.window_start = now_ns
+        self.period_ns = period_ns
+        self.last_start = None
+        self._reset()
+
+    def _reset(self):
+        self.count = self.intervals = 0
+        self.interval_sum = self.interval_max = 0
+        self.callback_sum = self.callback_max = 0
+        self.publish_sum = self.publish_max = 0
+        self.over4 = self.over10 = self.over20 = 0
+
+    def record(self, start, duration, publish_duration):
+        if self.last_start is not None:
+            gap = start - self.last_start
+            self.intervals += 1
+            self.interval_sum += gap
+            self.interval_max = max(self.interval_max, gap)
+            self.over4 += gap > 4_000_000
+            self.over10 += gap > 10_000_000
+            self.over20 += gap > 20_000_000
+        self.last_start = start
+        self.count += 1
+        self.callback_sum += duration
+        self.callback_max = max(self.callback_max, duration)
+        self.publish_sum += publish_duration
+        self.publish_max = max(self.publish_max, publish_duration)
+        if start - self.window_start < self.period_ns:
+            return None
+        report = (
+            f'servo timing: callbacks={self.count} intervals={self.intervals} '
+            f'interval_ms(mean/max)={self.interval_sum / max(self.intervals, 1) / 1e6:.3f}/{self.interval_max / 1e6:.3f} '
+            f'callback_ms(mean/max)={self.callback_sum / self.count / 1e6:.3f}/{self.callback_max / 1e6:.3f} '
+            f'publish_ms(mean/max)={self.publish_sum / self.count / 1e6:.3f}/{self.publish_max / 1e6:.3f} '
+            f'gaps_gt_4/10/20ms={self.over4}/{self.over10}/{self.over20}'
+        )
+        self.window_start = start
+        self._reset()
+        return report
 
 class ThrottleInterpolator(Node):
     def __init__(self):
@@ -44,6 +93,7 @@ class ThrottleInterpolator(Node):
         self.declare_parameter('servo_max')
         self.declare_parameter('servo_min')
         self.declare_parameter('steering_angle_to_servo_offset')
+        self.declare_parameter('servo_timing_diagnostics', True)
 
         self.rpm_input_topic = self.get_parameter('rpm_input_topic').value
         self.rpm_output_topic = self.get_parameter('rpm_output_topic').value
@@ -80,6 +130,8 @@ class ThrottleInterpolator(Node):
             1)
 
         self.last_servo_publish_ns = self.get_clock().now().nanoseconds
+        self.servo_timing = (ServoTimingStats(monotonic_ns())
+                             if self.get_parameter('servo_timing_diagnostics').value else None)
         self.servo_timer = self.create_timer(1.0/self.servo_smoother_rate, self._publish_servo_command)
 
         self.max_delta_rpm = abs(self.speed_to_erpm_gain * self.max_acceleration / self.throttle_smoother_rate)
@@ -101,6 +153,9 @@ class ThrottleInterpolator(Node):
         self.desired_rpm = input_rpm
 
     def _publish_servo_command(self):
+        timing = self.servo_timing
+        if timing is not None:
+            callback_start = monotonic_ns()
         now_ns = self.get_clock().now().nanoseconds
         # Executor jitter must not reduce the configured radians/second slew.
         # Use the timer's ROS clock; rebase without movement after a clock reset.
@@ -113,7 +168,15 @@ class ThrottleInterpolator(Node):
         self.last_servo = smoothed_servo
         servo_msg = Float64()
         servo_msg.data = float(smoothed_servo)
+        if timing is not None:
+            publish_start = monotonic_ns()
         self.servo_output.publish(servo_msg)
+        if timing is not None:
+            finished = monotonic_ns()
+            report = timing.record(callback_start, finished - callback_start,
+                                   finished - publish_start)
+            if report is not None:
+                self.get_logger().info(report)
 
     def _process_servo_command(self,msg):
         input_servo = msg.data
