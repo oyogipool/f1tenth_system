@@ -21,7 +21,7 @@
 # SOFTWARE.
 
 import rclpy
-from time import monotonic_ns
+from time import monotonic_ns, thread_time_ns
 from rclpy.node import Node
 
 from std_msgs.msg import Float64
@@ -44,9 +44,21 @@ class ServoTimingStats:
         self.interval_sum = self.interval_max = 0
         self.callback_sum = self.callback_max = 0
         self.publish_sum = self.publish_max = 0
+        self.callback_cpu_sum = self.callback_cpu_max = 0
+        self.publish_cpu_sum = self.publish_cpu_max = 0
+        self.inputs = {'servo': [0, 0, 0, 0, 0], 'throttle': [0, 0, 0, 0, 0]}
         self.over4 = self.over10 = self.over20 = 0
 
-    def record(self, start, duration, publish_duration):
+    def record_input(self, kind, wall_ns, cpu_ns):
+        # Count, wall sum/max, CPU sum/max. No per-message formatting or logging.
+        values = self.inputs[kind]
+        values[0] += 1
+        values[1] += wall_ns
+        values[2] = max(values[2], wall_ns)
+        values[3] += cpu_ns
+        values[4] = max(values[4], cpu_ns)
+
+    def record(self, start, duration, publish_duration, cpu_duration=0, publish_cpu=0):
         if self.last_start is not None:
             gap = start - self.last_start
             self.intervals += 1
@@ -61,6 +73,10 @@ class ServoTimingStats:
         self.callback_max = max(self.callback_max, duration)
         self.publish_sum += publish_duration
         self.publish_max = max(self.publish_max, publish_duration)
+        self.callback_cpu_sum += cpu_duration
+        self.callback_cpu_max = max(self.callback_cpu_max, cpu_duration)
+        self.publish_cpu_sum += publish_cpu
+        self.publish_cpu_max = max(self.publish_cpu_max, publish_cpu)
         if start - self.window_start < self.period_ns:
             return None
         report = (
@@ -68,8 +84,14 @@ class ServoTimingStats:
             f'interval_ms(mean/max)={self.interval_sum / max(self.intervals, 1) / 1e6:.3f}/{self.interval_max / 1e6:.3f} '
             f'callback_ms(mean/max)={self.callback_sum / self.count / 1e6:.3f}/{self.callback_max / 1e6:.3f} '
             f'publish_ms(mean/max)={self.publish_sum / self.count / 1e6:.3f}/{self.publish_max / 1e6:.3f} '
+            f'callback_cpu_ms(mean/max)={self.callback_cpu_sum / self.count / 1e6:.3f}/{self.callback_cpu_max / 1e6:.3f} '
+            f'publish_cpu_ms(mean/max)={self.publish_cpu_sum / self.count / 1e6:.3f}/{self.publish_cpu_max / 1e6:.3f} '
             f'gaps_gt_4/10/20ms={self.over4}/{self.over10}/{self.over20}'
         )
+        for kind, (count, wall_sum, wall_max, cpu_sum, cpu_max) in self.inputs.items():
+            report += (f' | {kind}_input: n={count} '
+                       f'wall_ms(mean/max)={wall_sum / max(count, 1) / 1e6:.3f}/{wall_max / 1e6:.3f} '
+                       f'cpu_ms(mean/max)={cpu_sum / max(count, 1) / 1e6:.3f}/{cpu_max / 1e6:.3f}')
         self.window_start = start
         self._reset()
         return report
@@ -147,15 +169,23 @@ class ThrottleInterpolator(Node):
         self.rpm_output.publish(rpm_msg)
             
     def _process_throttle_command(self,msg):
+        timing = self.servo_timing
+        if timing is not None:
+            start = monotonic_ns()
+            cpu_start = thread_time_ns()
         input_rpm = msg.data
         # Do some sanity clipping
         input_rpm = min(max(input_rpm, self.min_rpm), self.max_rpm)
         self.desired_rpm = input_rpm
+        if timing is not None:
+            cpu_duration = thread_time_ns() - cpu_start
+            timing.record_input('throttle', monotonic_ns() - start, cpu_duration)
 
     def _publish_servo_command(self):
         timing = self.servo_timing
         if timing is not None:
             callback_start = monotonic_ns()
+            callback_cpu_start = thread_time_ns()
         now_ns = self.get_clock().now().nanoseconds
         # Executor jitter must not reduce the configured radians/second slew.
         # Use the timer's ROS clock; rebase without movement after a clock reset.
@@ -170,20 +200,31 @@ class ThrottleInterpolator(Node):
         servo_msg.data = float(smoothed_servo)
         if timing is not None:
             publish_start = monotonic_ns()
+            publish_cpu_start = thread_time_ns()
         self.servo_output.publish(servo_msg)
         if timing is not None:
+            cpu_finished = thread_time_ns()
             finished = monotonic_ns()
             report = timing.record(callback_start, finished - callback_start,
-                                   finished - publish_start)
+                                   finished - publish_start,
+                                   cpu_finished - callback_cpu_start,
+                                   cpu_finished - publish_cpu_start)
             if report is not None:
                 self.get_logger().info(report)
 
     def _process_servo_command(self,msg):
+        timing = self.servo_timing
+        if timing is not None:
+            start = monotonic_ns()
+            cpu_start = thread_time_ns()
         input_servo = msg.data
         # Do some sanity clipping
         input_servo = min(max(input_servo, self.min_servo), self.max_servo)
         # set the target servo position
         self.desired_servo_position = input_servo
+        if timing is not None:
+            cpu_duration = thread_time_ns() - cpu_start
+            timing.record_input('servo', monotonic_ns() - start, cpu_duration)
 
 def main(args=None):
     rclpy.init(args=args)
