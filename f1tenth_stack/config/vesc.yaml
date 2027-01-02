@@ -2,7 +2,9 @@
   # general parameters shared by all vesc-related nodes
   ros__parameters:
     # erpm (electrical rpm) = speed_to_erpm_gain * speed (meters / second) + speed_to_erpm_offset
-    speed_to_erpm_gain: 4614.0
+    # VESC counts 6 tachometer ticks/electrical revolution: gain = 60 / (6 * 0.00225 m/tick).
+    # Shared by command conversion, odometry, and throttle acceleration limiting.
+    speed_to_erpm_gain: 4444.444444
     speed_to_erpm_offset: 0.0
 
     # servo value (0 to 1) =  steering_angle_to_servo_gain * steering angle (radians) + steering_angle_to_servo_offset
